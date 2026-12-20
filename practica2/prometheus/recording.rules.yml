@@ -1,0 +1,50 @@
+# Reglas de grabación: precalculan las series que usan el dashboard, las
+# alertas y el objetivo de servicio (SLO). Convención de nombres de Prometheus:
+#   nivel_de_agregación:métrica:operación
+groups:
+  - name: smartcampus-golden-signals
+    interval: 15s
+    rules:
+      # Tráfico: peticiones por segundo de cada servicio.
+      - record: job:http_requests:rate5m
+        expr: sum by (job) (rate(http_requests_total[5m]))
+
+      # Errores: proporción de respuestas 5xx (0-1).
+      - record: job:http_requests_errors:ratio_rate5m
+        # "or 0 * ..." da 0 (y no "sin datos") cuando aún no ha habido ningún 5xx.
+        expr: |
+          (
+            sum by (job) (rate(http_requests_total{status=~"5.."}[5m]))
+            or 0 * sum by (job) (rate(http_requests_total[5m]))
+          )
+          /
+          sum by (job) (rate(http_requests_total[5m]))
+
+      # Latencia: percentiles a partir del histograma.
+      - record: job:http_request_duration_seconds:p50_5m
+        expr: histogram_quantile(0.50, sum by (job, le) (rate(http_request_duration_seconds_bucket[5m])))
+      - record: job:http_request_duration_seconds:p95_5m
+        expr: histogram_quantile(0.95, sum by (job, le) (rate(http_request_duration_seconds_bucket[5m])))
+      - record: job:http_request_duration_seconds:p99_5m
+        expr: histogram_quantile(0.99, sum by (job, le) (rate(http_request_duration_seconds_bucket[5m])))
+
+  - name: smartcampus-slo
+    interval: 30s
+    rules:
+      # SLI de latencia: proporción de peticiones servidas en menos de 500 ms.
+      # Objetivo (SLO): 99 % en una ventana de 30 días.
+      - record: job:sli_latency_under_500ms:ratio_rate5m
+        expr: |
+          sum by (job) (rate(http_request_duration_seconds_bucket{le="0.5"}[5m]))
+          /
+          sum by (job) (rate(http_request_duration_seconds_count[5m]))
+      - record: job:sli_latency_under_500ms:ratio_rate1h
+        expr: |
+          sum by (job) (rate(http_request_duration_seconds_bucket{le="0.5"}[1h]))
+          /
+          sum by (job) (rate(http_request_duration_seconds_count[1h]))
+      - record: job:sli_latency_under_500ms:ratio_rate30d
+        expr: |
+          sum by (job) (increase(http_request_duration_seconds_bucket{le="0.5"}[30d]))
+          /
+          sum by (job) (increase(http_request_duration_seconds_count[30d]))

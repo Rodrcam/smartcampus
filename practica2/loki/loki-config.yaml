@@ -1,0 +1,62 @@
+# Loki en modo monolítico (un solo proceso) con almacenamiento en disco.
+auth_enabled: false            # un solo inquilino ("fake"), suficiente en local
+
+server:
+  http_listen_port: 3100
+  log_level: warn
+
+common:
+  instance_addr: 127.0.0.1
+  path_prefix: /loki
+  replication_factor: 1
+  ring:
+    kvstore:
+      store: inmemory
+  storage:
+    filesystem:
+      chunks_directory: /loki/chunks
+      rules_directory: /loki/rules
+
+schema_config:
+  configs:
+    - from: 2024-01-01
+      store: tsdb
+      object_store: filesystem
+      schema: v13
+      index:
+        prefix: index_
+        period: 24h            # la retención exige índices diarios
+
+limits_config:
+  # Retención: 7 días (ver la sección "Decisiones" del README).
+  retention_period: 168h
+  # Etiquetas de los streams: solo app, env y service. Loki 3 añade por su
+  # cuenta service_name; se desactiva para no duplicar la de service.
+  discover_service_name: []
+  max_label_names_per_series: 10
+  allow_structured_metadata: true
+  reject_old_samples: true
+  reject_old_samples_max_age: 168h
+
+compactor:
+  working_directory: /loki/compactor
+  compaction_interval: 10m
+  retention_enabled: true      # sin esto retention_period no borra nada
+  retention_delete_delay: 2h
+  delete_request_store: filesystem
+
+# Ruler: alertas sobre logs (ampliación). Las reglas están en
+# loki/rules/fake/alertas-logs.yaml y avisan al mismo Alertmanager.
+ruler:
+  alertmanager_url: http://alertmanager:9093
+  enable_api: true
+  enable_alertmanager_v2: true
+  storage:
+    type: local
+    local:
+      directory: /etc/loki/rules
+  rule_path: /loki/rules-temp
+  evaluation_interval: 30s
+
+analytics:
+  reporting_enabled: false

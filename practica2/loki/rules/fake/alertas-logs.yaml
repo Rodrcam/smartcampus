@@ -1,0 +1,18 @@
+# Alertas sobre logs evaluadas por el ruler de Loki (ampliación opcional).
+# "fake" es el inquilino por defecto cuando auth_enabled es false.
+groups:
+  - name: smartcampus-logs
+    rules:
+      - alert: ErrorLogsBurst
+        expr: |
+          sum by (service) (count_over_time({app="smartcampus"} | json | __error__="" | level="ERROR" [5m])) > 20
+        for: 1m
+        labels:
+          severity: warning
+          source: loki
+        annotations:
+          summary: "{{ $labels.service }} ha escrito más de 20 logs de error en 5 minutos"
+          runbook: >-
+            1) Grafana > Explore > Loki: {app="smartcampus", service="{{ $labels.service }}"} | json | level="ERROR".
+            2) Abrir un log y pulsar "Ver traza en Jaeger" para ver la petición completa.
+            3) Contrastar con el panel "Errores 5xx por servicio" del dashboard.

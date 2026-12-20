@@ -1,0 +1,13 @@
+fastapi==0.161.1
+uvicorn==0.54.0
+psycopg[binary]==3.3.6
+psycopg-pool==3.3.3
+httpx==0.29.0
+prometheus-client==0.27.0
+# OpenTelemetry: SDK, exportador OTLP y las instrumentaciones automáticas que
+# carga opentelemetry-instrument al arrancar (FastAPI, psycopg y httpx).
+opentelemetry-distro==0.67b2
+opentelemetry-exporter-otlp-proto-http==1.46.2
+opentelemetry-instrumentation-fastapi==0.67b2
+opentelemetry-instrumentation-psycopg==0.67b2
+opentelemetry-instrumentation-httpx==0.67b2

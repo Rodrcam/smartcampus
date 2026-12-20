@@ -1,0 +1,378 @@
+# SmartCampus · Práctica 2: observabilidad integral (métricas, logs y trazas).
+#
+#   docker compose up -d --build     levanta TODO (aplicación + observabilidad)
+#   docker compose ps                estado y healthchecks
+#   docker compose down -v           lo para y borra los volúmenes (entorno limpio)
+#
+# Toda la configuración llega por variables de entorno. Funciona sin .env con
+# valores de desarrollo; para cambiarlos: cp .env.example .env y editarlo.
+#
+#   Flujo de las señales
+#   --------------------
+#   loadgen -> frontend (nginx) -> backend (FastAPI) -> notificaciones (FastAPI)
+#                                      \-> database (PostgreSQL)
+#   métricas: Prometheus lee /metrics de backend y notificaciones, node-exporter
+#             y cAdvisor; evalúa las reglas y avisa a Alertmanager -> alert-receiver
+#   logs:     stdout (JSON) -> driver fluentd de Docker -> Fluent Bit -> Loki
+#   trazas:   OTLP -> OpenTelemetry Collector (muestreo + lotes) -> Jaeger v2
+#   Grafana lee Prometheus, Loki y Jaeger y enlaza log -> traza.
+
+name: smartcampus-obs
+
+# Logs de los servicios de aplicación hacia Fluent Bit. Docker los envía desde
+# el propio demonio, por eso la dirección es localhost:24224 (puerto publicado
+# por fluent-bit). fluentd-async: el contenedor arranca aunque Fluent Bit aún
+# no esté listo (los logs esperan en un búfer). "docker compose logs" sigue
+# funcionando gracias a la caché local de Docker ("dual logging").
+x-fluent-bit-logging: &fluent-bit-logging
+  driver: fluentd
+  options: &fluent-bit-options
+    fluentd-address: localhost:24224
+    fluentd-async: "true"
+
+# Variables comunes de OpenTelemetry para los servicios Python.
+x-otel-env: &otel-env
+  OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
+  OTEL_EXPORTER_OTLP_PROTOCOL: http/protobuf
+  OTEL_TRACES_EXPORTER: otlp
+  OTEL_METRICS_EXPORTER: none        # las métricas van por /metrics (Prometheus)
+  OTEL_LOGS_EXPORTER: none           # los logs van por stdout (Fluent Bit)
+  # El SDK guarda el 100 % de lo que recibe (y respeta la decisión del padre);
+  # el muestreo de verdad se hace en el Collector (TRACE_SAMPLING_PERCENTAGE).
+  OTEL_TRACES_SAMPLER: parentbased_always_on
+  OTEL_PYTHON_FASTAPI_EXCLUDED_URLS: "health,metrics"
+  OTEL_SEMCONV_STABILITY_OPT_IN: http
+
+services:
+  # ===================== Aplicación =====================================
+  database:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: ${DB_NAME:-smartcampus}
+      POSTGRES_USER: ${DB_USER:-smartcampus}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-smartcampus_dev}
+    volumes:
+      - db-data:/var/lib/postgresql/data
+      - ./database/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    networks: [backend-net]
+    mem_limit: 512m
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    logging:
+      <<: *fluent-bit-logging
+      options: {<<: *fluent-bit-options, tag: database}
+    depends_on:
+      fluent-bit: {condition: service_started}
+    restart: unless-stopped
+
+  notificaciones:
+    build:
+      context: ./app
+      dockerfile: notificaciones/Dockerfile
+    image: smartcampus-notificaciones:2.0
+    environment:
+      <<: *otel-env
+      SERVICE_NAME: notificaciones
+      OTEL_SERVICE_NAME: notificaciones
+      OTEL_RESOURCE_ATTRIBUTES: service.namespace=smartcampus,deployment.environment.name=${APP_ENV:-development}
+      APP_ENV: ${APP_ENV:-development}
+      # Simulador de fallos: valores al arrancar (se cambian en caliente con /admin/fault)
+      ERROR_RATE: ${NOTIFICACIONES_ERROR_RATE:-0}
+      LATENCY_MS: ${NOTIFICACIONES_LATENCY_MS:-0}
+      ADMIN_TOKEN: ${ADMIN_TOKEN:-dev-admin-token}
+    ports:
+      - "8001:8001"        # /metrics y /admin/fault (simulación de incidentes)
+    networks: [backend-net, obs-net]
+    mem_limit: 256m
+    depends_on:
+      otel-collector: {condition: service_started}
+      fluent-bit: {condition: service_started}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8001/health/live', timeout=2)"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+    logging:
+      <<: *fluent-bit-logging
+      options: {<<: *fluent-bit-options, tag: notificaciones}
+    restart: unless-stopped
+
+  backend:
+    build:
+      context: ./app
+      dockerfile: backend/Dockerfile
+    image: smartcampus-backend:2.0
+    environment:
+      <<: *otel-env
+      SERVICE_NAME: backend
+      OTEL_SERVICE_NAME: backend
+      OTEL_RESOURCE_ATTRIBUTES: service.namespace=smartcampus,deployment.environment.name=${APP_ENV:-development}
+      APP_ENV: ${APP_ENV:-development}
+      DB_HOST: database
+      DB_PORT: "5432"
+      DB_NAME: ${DB_NAME:-smartcampus}
+      DB_USER: ${DB_USER:-smartcampus}
+      DB_PASSWORD: ${DB_PASSWORD:-smartcampus_dev}
+      NOTIFICACIONES_URL: http://notificaciones:8001
+      NOTIFICACIONES_TIMEOUT_S: "3"
+      ERROR_RATE: ${BACKEND_ERROR_RATE:-0}
+      LATENCY_MS: ${BACKEND_LATENCY_MS:-0}
+      ADMIN_TOKEN: ${ADMIN_TOKEN:-dev-admin-token}
+    ports:
+      - "8000:8000"        # API directa: /metrics, /docs, /admin/fault
+    networks: [frontend-net, backend-net, obs-net]
+    mem_limit: 256m
+    depends_on:
+      database: {condition: service_healthy}
+      notificaciones: {condition: service_healthy}
+      otel-collector: {condition: service_started}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=2)"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+    logging:
+      <<: *fluent-bit-logging
+      options: {<<: *fluent-bit-options, tag: backend}
+    restart: unless-stopped
+
+  frontend:
+    build: ./app/frontend
+    image: smartcampus-frontend:2.0
+    environment:
+      BACKEND_URL: http://backend:8000
+      APP_ENV: ${APP_ENV:-development}
+      OTEL_SERVICE_NAME: frontend
+      OTEL_EXPORTER_OTLP_GRPC_ENDPOINT: otel-collector:4317
+    ports:
+      - "8080:80"          # punto de entrada: http://localhost:8080
+    networks: [frontend-net, obs-net]
+    mem_limit: 128m
+    depends_on:
+      backend: {condition: service_healthy}
+      otel-collector: {condition: service_started}
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/nginx-health"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+    logging:
+      <<: *fluent-bit-logging
+      options: {<<: *fluent-bit-options, tag: frontend}
+    restart: unless-stopped
+
+  # Tráfico sintético para que los paneles tengan datos desde el principio.
+  # Para pararlo: docker compose stop loadgen
+  loadgen:
+    build: ./app/loadgen
+    image: smartcampus-loadgen:2.0
+    environment:
+      TARGET_URL: http://frontend
+      LOAD_RPS: ${LOAD_RPS:-5}
+      LOAD_WORKERS: "6"
+    networks: [frontend-net]
+    depends_on:
+      frontend: {condition: service_healthy}
+    restart: unless-stopped
+
+  # ===================== Métricas y alertas =============================
+  prometheus:
+    image: prom/prometheus:v3.17.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      # Retención (ver "Decisiones" en el README): lo que llegue antes, días o tamaño.
+      - --storage.tsdb.retention.time=${PROMETHEUS_RETENTION_TIME:-15d}
+      - --storage.tsdb.retention.size=${PROMETHEUS_RETENTION_SIZE:-2GB}
+      - --web.enable-lifecycle
+    volumes:
+      - ./prometheus:/etc/prometheus:ro
+      - prometheus-data:/prometheus
+    ports:
+      - "9090:9090"
+    networks: [obs-net]
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:9090/-/ready"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+
+  alertmanager:
+    image: prom/alertmanager:v0.35.1
+    command:
+      - --config.file=/etc/alertmanager/alertmanager.yml
+      - --storage.path=/alertmanager
+    volumes:
+      - ./alertmanager:/etc/alertmanager:ro
+      - alertmanager-data:/alertmanager
+    ports:
+      - "9093:9093"
+    networks: [obs-net]
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:9093/-/ready"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+
+  # Receptor real de las alertas (webhook local): http://localhost:5001
+  alert-receiver:
+    build: ./app/alert-receiver
+    image: smartcampus-alert-receiver:2.0
+    environment:
+      APP_ENV: ${APP_ENV:-development}
+    ports:
+      - "5001:5001"
+    networks: [obs-net]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:5001/health', timeout=2)"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+    logging:
+      <<: *fluent-bit-logging
+      options: {<<: *fluent-bit-options, tag: alert-receiver}
+    depends_on:
+      fluent-bit: {condition: service_started}
+    restart: unless-stopped
+
+  node-exporter:
+    image: prom/node-exporter:v1.13.1
+    command:
+      - --path.rootfs=/rootfs
+      - --path.procfs=/host/proc
+      - --path.sysfs=/host/sys
+      - --collector.filesystem.mount-points-exclude=^/(dev|proc|sys|var/lib/docker/.+)($$|/)
+    # Sin "rslave": Docker Desktop (Windows/macOS) no lo admite.
+    volumes:
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
+      - /:/rootfs:ro
+    networks: [obs-net]
+    restart: unless-stopped
+
+  cadvisor:
+    image: gcr.io/cadvisor/cadvisor:v0.55.1
+    command:
+      - --docker_only=true
+      - --housekeeping_interval=15s
+      # Solo las métricas que se usan: menos series y menos CPU.
+      - --enable_metrics=cpu,memory,network
+      - --store_container_labels=false
+      # cAdvisor lee los contenedores a través de containerd. En Docker Engine
+      # (Linux) y Docker Desktop el socket por defecto es el de abajo; si el
+      # panel de memoria por contenedor sale vacío, ver el README.
+      - --containerd=${CADVISOR_CONTAINERD_SOCKET:-/run/containerd/containerd.sock}
+    privileged: true
+    volumes:
+      - /:/rootfs:ro
+      - /var/run:/var/run:ro
+      - /sys:/sys:ro
+      - /var/lib/docker/:/var/lib/docker:ro
+    networks: [obs-net]
+    restart: unless-stopped
+
+  # ===================== Logs ===========================================
+  loki:
+    image: grafana/loki:3.7.11
+    command: ["-config.file=/etc/loki/loki-config.yaml"]
+    volumes:
+      - ./loki/loki-config.yaml:/etc/loki/loki-config.yaml:ro
+      - ./loki/rules:/etc/loki/rules:ro
+      - loki-data:/loki
+    ports:
+      - "3100:3100"
+    networks: [obs-net]
+    restart: unless-stopped
+
+  fluent-bit:
+    image: fluent/fluent-bit:5.2.2
+    environment:
+      APP_ENV: ${APP_ENV:-development}
+    volumes:
+      - ./fluent-bit:/fluent-bit/etc:ro
+    ports:
+      # Solo en localhost: es la entrada del driver de logging de Docker.
+      - "127.0.0.1:24224:24224"
+      - "127.0.0.1:24224:24224/udp"
+    networks: [obs-net]
+    depends_on:
+      loki: {condition: service_started}
+    restart: unless-stopped
+
+  # ===================== Trazas =========================================
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.167.0
+    command: ["--config=/etc/otelcol/config.yaml"]
+    environment:
+      # 100 % en desarrollo. Propuesta para producción en el README.
+      TRACE_SAMPLING_PERCENTAGE: ${TRACE_SAMPLING_PERCENTAGE:-100}
+    volumes:
+      - ./otel-collector/config.yaml:/etc/otelcol/config.yaml:ro
+    ports:
+      - "4317:4317"        # OTLP gRPC
+      - "4318:4318"        # OTLP HTTP
+    networks: [obs-net]
+    depends_on:
+      jaeger: {condition: service_started}
+    restart: unless-stopped
+
+  jaeger:
+    image: jaegertracing/jaeger:2.20.0
+    command: ["--config=/etc/jaeger/config.yaml"]
+    volumes:
+      - ./jaeger/config.yaml:/etc/jaeger/config.yaml:ro
+    ports:
+      - "16686:16686"      # interfaz web
+    networks: [obs-net]
+    restart: unless-stopped
+
+  # ===================== Visualización ==================================
+  grafana:
+    image: grafana/grafana:13.3.3
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      # Nunca la de fábrica (admin). En un equipo real se define en .env.
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-smartcampus-dev}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_NEWS_NEWS_FEED_ENABLED: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/golden-signals.json
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    ports:
+      - "3000:3000"
+    networks: [obs-net]
+    depends_on:
+      prometheus: {condition: service_healthy}
+      loki: {condition: service_started}
+      jaeger: {condition: service_started}
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:3000/api/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 20s
+    restart: unless-stopped
+
+networks:
+  frontend-net:    # loadgen, frontend y backend
+  backend-net:     # backend, notificaciones y base de datos
+  obs-net:         # servicios instrumentados y pila de observabilidad
+
+volumes:
+  db-data:
+  prometheus-data:
+  alertmanager-data:
+  loki-data:
+  grafana-data:

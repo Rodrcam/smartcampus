@@ -1,0 +1,59 @@
+# Jaeger v2 (basado en el OpenTelemetry Collector) en modo "todo en uno":
+# recibe OTLP del Collector, guarda las trazas en memoria y sirve la UI.
+service:
+  extensions: [jaeger_storage, jaeger_query, healthcheckv2]
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [jaeger_storage_exporter]
+  telemetry:
+    resource:
+      service.name: jaeger
+    metrics:
+      level: basic
+      readers:
+        - pull:
+            exporter:
+              prometheus:
+                host: 0.0.0.0
+                port: 8888
+    logs:
+      level: warn
+
+extensions:
+  jaeger_query:
+    storage:
+      traces: memoria
+    http:
+      endpoint: 0.0.0.0:16686
+
+  jaeger_storage:
+    backends:
+      memoria:
+        # Almacenamiento en memoria: suficiente para la práctica. Se guardan
+        # como máximo las últimas 50 000 trazas (las más antiguas se descartan)
+        # y se pierden al reiniciar Jaeger. En producción: Elasticsearch,
+        # OpenSearch o Cassandra con su propia retención (ver README).
+        memory:
+          max_traces: 50000
+
+  healthcheckv2:
+    use_v2: true
+    http:
+      endpoint: 0.0.0.0:13133
+
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+      http:
+        endpoint: 0.0.0.0:4318
+
+processors:
+  batch:
+
+exporters:
+  jaeger_storage_exporter:
+    trace_storage: memoria

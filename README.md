@@ -5,6 +5,10 @@ espacios universitarios. La misma aplicación se despliega de dos formas: con
 **Docker Compose** y con **Kubernetes** (Minikube), para comparar ambos
 enfoques.
 
+> **Práctica 2 (observabilidad):** métricas, logs y trazas de esta misma
+> aplicación, con Prometheus, Grafana, Alertmanager, Loki, Fluent Bit,
+> OpenTelemetry y Jaeger, en la carpeta [`practica2/`](practica2/README.md).
+
 ## Arquitectura
 
 ```

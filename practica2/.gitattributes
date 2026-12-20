@@ -1,0 +1,5 @@
+# Ficheros que se usan dentro de contenedores Linux: siempre con finales de línea LF,
+# aunque el repositorio se clone en Windows.
+* text=auto eol=lf
+*.ps1 text eol=crlf
+*.png binary

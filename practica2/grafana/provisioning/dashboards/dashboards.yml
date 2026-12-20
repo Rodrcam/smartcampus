@@ -1,0 +1,14 @@
+# Proveedor de dashboards: carga todos los JSON de /var/lib/grafana/dashboards
+# (carpeta grafana/dashboards del repositorio).
+apiVersion: 1
+
+providers:
+  - name: smartcampus
+    folder: SmartCampus
+    type: file
+    disableDeletion: true
+    allowUiUpdates: false
+    updateIntervalSeconds: 30
+    options:
+      path: /var/lib/grafana/dashboards
+      foldersFromFilesStructure: false

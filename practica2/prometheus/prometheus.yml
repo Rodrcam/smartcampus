@@ -1,0 +1,68 @@
+# Configuración de Prometheus. La retención va en la línea de comandos
+# (docker-compose.yml): --storage.tsdb.retention.time y .size.
+global:
+  scrape_interval: 15s       # equilibrio entre detalle y volumen de datos
+  evaluation_interval: 15s   # cada cuánto se evalúan las reglas
+  external_labels:
+    app: smartcampus
+
+rule_files:
+  - /etc/prometheus/recording.rules.yml
+  - /etc/prometheus/alert.rules.yml
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ["alertmanager:9093"]
+
+scrape_configs:
+  # --- Aplicación (los nombres de job son los mismos que el service.name de
+  # las trazas y la label service de Loki: backend, notificaciones) --------
+  - job_name: backend
+    static_configs:
+      - targets: ["backend:8000"]
+        labels: {tier: app}
+
+  - job_name: notificaciones
+    static_configs:
+      - targets: ["notificaciones:8001"]
+        labels: {tier: app}
+
+  # --- Infraestructura ------------------------------------------------------
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]
+
+  - job_name: node-exporter          # CPU, memoria y disco de la máquina
+    static_configs:
+      - targets: ["node-exporter:9100"]
+
+  - job_name: cadvisor               # CPU y memoria de cada contenedor
+    static_configs:
+      - targets: ["cadvisor:8080"]
+
+  # --- Pila de observabilidad (vigilar al vigilante) ------------------------
+  - job_name: alertmanager
+    static_configs:
+      - targets: ["alertmanager:9093"]
+
+  - job_name: loki
+    static_configs:
+      - targets: ["loki:3100"]
+
+  - job_name: grafana
+    static_configs:
+      - targets: ["grafana:3000"]
+
+  - job_name: otel-collector
+    static_configs:
+      - targets: ["otel-collector:8888"]
+
+  - job_name: fluent-bit
+    metrics_path: /api/v2/metrics/prometheus
+    static_configs:
+      - targets: ["fluent-bit:2020"]
+
+  - job_name: jaeger
+    static_configs:
+      - targets: ["jaeger:8888"]
