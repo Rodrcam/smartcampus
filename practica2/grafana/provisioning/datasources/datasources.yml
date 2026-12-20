@@ -1,0 +1,57 @@
+# Fuentes de datos de Grafana como código: se crean solas al arrancar.
+# Los uid son fijos para que los dashboards y los enlaces entre fuentes los
+# encuentren en cualquier equipo. Grafana sustituye ${VAR} por variables de
+# entorno en estos ficheros: por eso los "$" literales se escriben "$$".
+apiVersion: 1
+
+datasources:
+  - name: Prometheus
+    uid: prometheus
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+    editable: false
+    jsonData:
+      httpMethod: POST
+      timeInterval: 15s          # igual que el scrape_interval
+
+  - name: Loki
+    uid: loki
+    type: loki
+    access: proxy
+    url: http://loki:3100
+    editable: false
+    jsonData:
+      maxLines: 1000
+      # Correlación log -> traza: en cada línea con "trace_id":"<32 hex>"
+      # Grafana muestra el botón "Ver traza en Jaeger", que abre la cascada de
+      # esa petición en la fuente de datos Jaeger.
+      derivedFields:
+        - name: TraceID
+          matcherType: regex
+          matcherRegex: '"trace_id":"([0-9a-f]{32})"'
+          datasourceUid: jaeger
+          url: "$${__value.raw}"
+          urlDisplayLabel: "Ver traza en Jaeger"
+
+  - name: Jaeger
+    uid: jaeger
+    type: jaeger
+    access: proxy
+    url: http://jaeger:16686
+    editable: false
+    jsonData:
+      # Correlación traza -> logs (ampliación): desde un span, "Logs for this
+      # span" abre en Loki los logs del mismo servicio con ese trace_id.
+      tracesToLogsV2:
+        datasourceUid: loki
+        spanStartTimeShift: "-5m"
+        spanEndTimeShift: "5m"
+        filterByTraceID: true
+        filterBySpanID: false
+        tags:
+          - key: service.name
+            value: service
+      nodeGraph:
+        enabled: true

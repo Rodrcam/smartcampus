@@ -1,0 +1,104 @@
+# Reglas de alerta de SmartCampus.
+#
+# Todas llevan:
+#   for        tiempo que la condición debe mantenerse antes de avisar (evita
+#              alertas por un pico aislado);
+#   severity   critical = hay que actuar ya (usuarios afectados);
+#              warning  = degradación, revisar en horario laboral;
+#   summary    qué pasa, con el valor actual;
+#   runbook    qué mirar primero y en qué panel del dashboard
+#              "SmartCampus · Golden Signals" (Grafana, http://localhost:3000).
+groups:
+  - name: smartcampus-alertas
+    rules:
+      - alert: AppDown
+        expr: up{tier="app"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "El servicio {{ $labels.job }} no responde a Prometheus desde hace más de 1 minuto"
+          description: "El target {{ $labels.instance }} del job {{ $labels.job }} está DOWN."
+          runbook: >-
+            1) docker compose ps: ¿el contenedor {{ $labels.job }} está running y healthy?
+            2) docker compose logs {{ $labels.job }} o, en Grafana, panel "Logs de error recientes" filtrando service={{ $labels.job }}.
+            3) Prometheus > Status > Targets para ver el error del scrape.
+          dashboard: "http://localhost:3000/d/smartcampus-golden"
+
+      - alert: HighErrorRate
+        # Más del 5 % de respuestas 5xx en 5 minutos (y con tráfico real, para
+        # no avisar por una sola petición fallida a las tres de la mañana).
+        expr: |
+          job:http_requests_errors:ratio_rate5m > 0.05
+          and job:http_requests:rate5m > 0.1
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.job }} responde con error 5xx al {{ $value | humanizePercentage }} de las peticiones (umbral 5 %)"
+          runbook: >-
+            1) Panel "Errores 5xx por servicio" y "Tráfico por ruta y código" para ver qué ruta falla.
+            2) Panel de Loki "Errores en logs por servicio" y "Logs de error recientes": abrir un log de error y pulsar "Ver traza en Jaeger".
+            3) En la cascada de Jaeger, el span en rojo indica el servicio y la operación culpables.
+          dashboard: "http://localhost:3000/d/smartcampus-golden"
+
+      - alert: HighLatency
+        expr: job:http_request_duration_seconds:p95_5m > 0.5
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "La latencia p95 de {{ $labels.job }} es {{ $value | humanizeDuration }} (umbral 500 ms)"
+          runbook: >-
+            1) Panel "Latencia p50 / p95 / p99": ¿afecta a un servicio o a todos?
+            2) Panel "Saturación: CPU por servicio" y "Memoria de los contenedores" para descartar falta de recursos.
+            3) Jaeger: buscar trazas de {{ $labels.job }} con duración > 500ms y ver qué span se lleva el tiempo.
+          dashboard: "http://localhost:3000/d/smartcampus-golden"
+
+      - alert: HostHighCpuUsage
+        # Saturación: CPU de la máquina (node-exporter) por encima del 85 %.
+        expr: 1 - avg without (cpu, mode) (rate(node_cpu_seconds_total{mode="idle"}[5m])) > 0.85
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "La CPU del host está al {{ $value | humanizePercentage }} (umbral 85 %)"
+          runbook: >-
+            1) Panel "Saturación: CPU del host" y "CPU por contenedor" para ver qué contenedor consume.
+            2) docker stats para confirmarlo.
+            3) Si es el generador de carga, bajar LOAD_RPS; si es la aplicación, escalar o revisar la última versión desplegada.
+          dashboard: "http://localhost:3000/d/smartcampus-golden"
+
+      - alert: ContainerMemoryNearLimit
+        # Saturación: memoria de un contenedor de la aplicación cerca de su límite (mem_limit).
+        expr: |
+          max by (name) (container_memory_working_set_bytes{name=~".+-(backend|notificaciones|frontend|database)-[0-9]+"})
+          /
+          max by (name) (container_spec_memory_limit_bytes{name=~".+-(backend|notificaciones|frontend|database)-[0-9]+"} > 0)
+          > 0.9
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "El contenedor {{ $labels.name }} usa el {{ $value | humanizePercentage }} de su límite de memoria"
+          runbook: >-
+            1) Panel "Memoria de los contenedores": ¿crece sin parar (fuga) o es un pico?
+            2) Si llega al límite, Docker lo reinicia: docker inspect {{ $labels.name }} y mirar State.OOMKilled.
+          dashboard: "http://localhost:3000/d/smartcampus-golden"
+
+      - alert: LatencySLOBudgetBurn
+        # Consumo rápido del presupuesto de error del SLO de latencia (99 % < 500 ms):
+        # en la última hora se gasta el presupuesto 14,4 veces más rápido de lo
+        # permitido (a ese ritmo, el de 30 días se agota en ~2 días).
+        expr: |
+          (1 - job:sli_latency_under_500ms:ratio_rate1h) > (14.4 * 0.01)
+          and (1 - job:sli_latency_under_500ms:ratio_rate5m) > (14.4 * 0.01)
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.job }} está consumiendo el presupuesto de error del SLO de latencia 14,4 veces más rápido de lo permitido"
+          runbook: >-
+            1) Panel "SLO: peticiones por debajo de 500 ms" para ver cuánto presupuesto queda.
+            2) Seguir el runbook de HighLatency.
+          dashboard: "http://localhost:3000/d/smartcampus-golden"

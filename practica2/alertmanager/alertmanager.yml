@@ -1,0 +1,29 @@
+# Alertmanager: agrupa las alertas y las entrega al receptor.
+route:
+  receiver: webhook-local
+  # Un único aviso por alerta y servicio: si caen 3 reglas del mismo servicio
+  # llegan en el mismo grupo, no en tres mensajes sueltos.
+  group_by: [alertname, job, severity]
+  group_wait: 30s        # espera inicial para juntar alertas que llegan a la vez
+  group_interval: 2m     # cada cuánto se envían novedades de un grupo ya avisado
+  repeat_interval: 4h    # recordatorio si la alerta sigue activa
+  routes:
+    - matchers: [severity="critical"]
+      receiver: webhook-local
+      group_wait: 10s    # lo crítico se avisa antes
+      continue: false
+
+receivers:
+  - name: webhook-local
+    webhook_configs:
+      # Receptor real: el servicio alert-receiver escribe cada aviso en su log
+      # (y por tanto en Loki) y los muestra en http://localhost:5001
+      - url: http://alert-receiver:5001/alertas
+        send_resolved: true
+
+# Si la aplicación está caída, no tiene sentido avisar además de su tasa de
+# errores o su latencia: la alerta crítica AppDown inhibe a las demás.
+inhibit_rules:
+  - source_matchers: [alertname="AppDown"]
+    target_matchers: [severity=~"warning|critical", alertname!="AppDown"]
+    equal: [job]
